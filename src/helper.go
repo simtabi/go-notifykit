@@ -27,7 +27,7 @@ type helperBackend struct {
 	signed   []byte // the notifier this build installed, signed
 	rebuild  func() (string, []byte, error)
 	register signer
-	fallback Backend // osascript, for when macOS refuses the app
+	fallback Backend // osascript, for when the helper fails
 
 	mu sync.Mutex
 }
@@ -70,13 +70,27 @@ type helperPayload struct {
 	Open     string `json:"open,omitempty"`
 }
 
-// Send posts through the helper app. When macOS answers "not allowed", the
-// usual cause is a bundle LaunchServices has not caught up with (a new or
-// moved app is refused without the user ever being asked), so the app is
-// registered again and the notification retried once. If macOS still refuses,
-// it is shown through osascript instead, which macOS attributes to Script
-// Editor, and ErrDenied is returned only when that fails too.
+// Send posts through the helper app; see sendVia.
 func (h *helperBackend) Send(ctx context.Context, nt Notification) error {
+	_, err := h.sendVia(ctx, nt)
+	return err
+}
+
+// sendVia posts through the helper app and returns the name of the backend
+// that delivered it. When macOS answers "not allowed", the usual cause is a
+// bundle LaunchServices has not caught up with (a new or moved app is refused
+// without the user ever being asked), so the app is registered again and the
+// notification retried once. If the helper still fails, or fails any other way
+// (it will not launch, crashes, gives up after two minutes, or exits with
+// another status), the notification is shown once through osascript instead,
+// which macOS attributes to Script Editor. That happens only while desktop
+// delivery is on, never under go test or in CI. When osascript fails too, the
+// helper's error and osascript's are returned joined; a refusal is ErrDenied.
+//
+// A helper still running at the deadline is not a failure: it is waiting on
+// the permission prompt and posts once the user answers, so falling back then
+// would show the notification twice.
+func (h *helperBackend) sendVia(ctx context.Context, nt Notification) (string, error) {
 	group := nt.Group
 	if group != "" {
 		group = h.n.cfg.AppName + ":" + group
@@ -86,28 +100,38 @@ func (h *helperBackend) Send(ctx context.Context, nt Notification) error {
 		Image: nt.Icon, Open: nt.Open,
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
 	app, exe, err := h.verify()
 	if err != nil {
-		return err
+		return "", err
 	}
 	err = runHelper(ctx, command{name: exe, stdin: in})
-	if !notAllowed(err) {
-		return err
+	if notAllowed(err) {
+		if rerr := h.register(app); rerr != nil {
+			h.n.logf("re-registering the notifier app failed: %v", rerr)
+		} else {
+			err = runHelper(ctx, command{name: exe, stdin: in})
+		}
 	}
-	if rerr := h.register(app); rerr != nil {
-		h.n.logf("re-registering the notifier app failed: %v", rerr)
-	} else if err = runHelper(ctx, command{name: exe, stdin: in}); !notAllowed(err) {
-		return err
+	if err == nil || errors.Is(err, errPending) {
+		return h.Name(), err
 	}
-	h.n.logf("macOS does not allow notifications from the %s notifier app (System Settings > Notifications); falling back to osascript", h.n.cfg.AppName)
-	if ferr := h.fallback.Send(ctx, nt); ferr != nil {
+	why := fmt.Sprintf("the %s notifier app failed (%v)", h.n.cfg.AppName, err)
+	if notAllowed(err) {
 		var ee *exitError
 		errors.As(err, &ee)
-		return fmt.Errorf("%w: %s (osascript: %v)", ErrDenied, ee.msg, ferr)
+		err = fmt.Errorf("%w: %s", ErrDenied, ee.msg)
+		why = fmt.Sprintf("macOS does not allow notifications from the %s notifier app (System Settings > Notifications)", h.n.cfg.AppName)
 	}
-	return nil
+	if ok, off := h.n.Enabled(); !ok {
+		return "", fmt.Errorf("%w (no %s fallback: %s)", err, h.fallback.Name(), off)
+	}
+	h.n.logf("%s; falling back to %s", why, h.fallback.Name())
+	if ferr := h.fallback.Send(ctx, nt); ferr != nil {
+		return "", errors.Join(err, fmt.Errorf("%s: %w", h.fallback.Name(), ferr))
+	}
+	return h.fallback.Name(), nil
 }
 
 // verify re-reads the installed notifier before it is run and rebuilds the
