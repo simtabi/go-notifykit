@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Any helper failure falls back to `osascript` once.** The macOS fallback ran only when macOS refused the notifier
+  app (exit 3). A helper that would not launch, crashed, gave up after two minutes (exit 4) or exited with any other
+  status showed nothing. Now each of those shows the notification once through `osascript`, while desktop delivery is
+  on (never under `go test` or in CI). When both fail, the helper's error and `osascript`'s come back joined, and a
+  refusal is still `ErrDenied`. `Result.Backend` names the backend that delivered it, so a fallback reads
+  `osascript`. A helper still waiting on the permission prompt at `Timeout` stays `Pending` and does not fall back,
+  since it posts once the user answers.
+
 ## [0.1.1] - 2026-11-17
 
 ### Fixed

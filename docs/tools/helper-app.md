@@ -33,10 +33,13 @@ Registration is not optional. Without it the notification center logs `Failed to
 | Status | Meaning | `Send` returns |
 |---|---|---|
 | 0 | posted | `Result{Backend: "helper"}` |
-| 2 | bad input | an error |
+| 2 | bad input | shown through `osascript` instead (see below) |
 | 3 | macOS does not allow notifications from the app | the app is registered again and the notification retried once; if it is still refused, it is shown through `osascript`, and `ErrDenied` comes back only if that fails too |
-| 4 | no answer within two minutes | an error |
-| still running at `Timeout` | macOS is showing its permission prompt | `Result{Pending: true}`; the banner follows once the user allows it |
+| 4 | no answer within two minutes | shown through `osascript` instead |
+| any other status, or the notifier will not launch | a crash, a missing or unrunnable notifier | shown through `osascript` instead |
+| still running at `Timeout` | macOS is showing its permission prompt | `Result{Pending: true}`; the banner follows once the user allows it, so there is no fallback |
+
+Every failure falls back to `osascript` once, and only while desktop delivery is on: under `go test` or in CI the helper's error comes back and `osascript` is not run. A notification shown that way returns `Result{Backend: "osascript"}`, and the log gets one line saying why. When `osascript` fails too, `Send` returns the helper's error and `osascript`'s joined (`errors.Is(err, ErrDenied)` still holds for a refusal).
 
 ## Permission
 

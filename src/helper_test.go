@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -297,7 +298,7 @@ func TestHelperSendPassesJSON(t *testing.T) {
 func TestNotAllowedReregistersRetriesThenFallsBack(t *testing.T) {
 	old := runHelper
 	t.Cleanup(func() { runHelper = old })
-	n, _ := New(Config{AppName: "demo", AppID: "com.example.demo"})
+	n := desktopOn(t)
 	setup := func(answers ...error) (*helperBackend, *int, *[]string, *Recorder) {
 		calls, regs, fb := 0, []string{}, &Recorder{}
 		runHelper = func(context.Context, command) error { e := answers[calls]; calls++; return e }
@@ -317,16 +318,123 @@ func TestNotAllowedReregistersRetriesThenFallsBack(t *testing.T) {
 	if err := h.Send(context.Background(), Notification{Title: "t"}); err != nil || *calls != 2 || len(*regs) != 1 || len(fb.Sent()) != 1 {
 		t.Fatalf("err %v, calls %d, registrations %d, fallback %d", err, *calls, len(*regs), len(fb.Sent()))
 	}
-	// Another failure is reported, not retried.
-	h, calls, _, fb = setup(&exitError{code: 1, msg: "boom"})
-	if err := h.Send(context.Background(), Notification{Title: "t"}); err == nil || *calls != 1 || len(fb.Sent()) != 0 {
-		t.Fatalf("err %v, calls %d, fallback %d", err, *calls, len(fb.Sent()))
+	// Another failure is not retried or re-registered: it goes straight to the
+	// fallback.
+	h, calls, regs, fb = setup(&exitError{code: 1, msg: "boom"})
+	if err := h.Send(context.Background(), Notification{Title: "t"}); err != nil || *calls != 1 || len(*regs) != 0 || len(fb.Sent()) != 1 {
+		t.Fatalf("err %v, calls %d, registrations %d, fallback %d", err, *calls, len(*regs), len(fb.Sent()))
 	}
 	// When the fallback fails too, the refusal is ErrDenied.
 	h, _, _, _ = setup(denied, denied)
 	h.fallback = failing{}
 	if err := h.Send(context.Background(), Notification{Title: "t"}); !errors.Is(err, ErrDenied) {
 		t.Fatalf("err %v, want ErrDenied", err)
+	}
+}
+
+// desktopOn is a Notifier whose desktop delivery is on, as outside go test and
+// CI, so the helper's osascript fallback is allowed.
+func desktopOn(t *testing.T) *Notifier {
+	t.Helper()
+	n, err := New(Config{AppName: "demo", AppID: "com.example.demo", Getenv: env()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.testing = func() bool { return false }
+	return n
+}
+
+// Any helper failure, not only a refusal, is shown through osascript once,
+// and the result names the backend that delivered it.
+func TestEveryHelperFailureFallsBackOnce(t *testing.T) {
+	old := runHelper
+	t.Cleanup(func() { runHelper = old })
+	cases := []struct {
+		name    string
+		answer  error
+		runs    int // helper runs: a refusal is registered again and retried
+		denied  bool
+		message string // in the joined error when osascript fails too
+	}{
+		{"refused (exit 3)", &exitError{code: 3, msg: "not allowed"}, 2, true, "not allowed"},
+		{"another exit code", &exitError{code: 1, msg: "boom"}, 1, false, "boom"},
+		{"timed out (exit 4)", &exitError{code: 4, msg: "timed out waiting for the notification center"}, 1, false, "timed out"},
+		{"launch error", &os.PathError{Op: "fork/exec", Path: "/x/notifier", Err: os.ErrPermission}, 1, false, "fork/exec"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			n := desktopOn(t)
+			runs := 0
+			runHelper = func(context.Context, command) error { runs++; return c.answer }
+			fb := &Recorder{}
+			h := &helperBackend{n: n, app: "/s/demo Notifier.app", exe: "/x/notifier", fallback: fb,
+				register: func(string) error { return nil }}
+			via, err := h.sendVia(context.Background(), Notification{Title: "t"})
+			if err != nil || runs != c.runs || len(fb.Sent()) != 1 || via != fb.Name() {
+				t.Fatalf("err %v, via %q, helper runs %d, fallback %d", err, via, runs, len(fb.Sent()))
+			}
+			// Both fail: the helper's error and the fallback's, joined.
+			runs = 0
+			h.fallback = failing{}
+			_, err = h.sendVia(context.Background(), Notification{Title: "t"})
+			if err == nil || !strings.Contains(err.Error(), c.message) || !strings.Contains(err.Error(), "boom") ||
+				errors.Is(err, ErrDenied) != c.denied {
+				t.Fatalf("err %v, want the helper's %q joined with the fallback's, ErrDenied %v", err, c.message, c.denied)
+			}
+		})
+	}
+}
+
+// A helper success, and a helper still waiting on the permission prompt (it
+// posts once the user answers), never touch osascript.
+func TestHelperSuccessAndPendingNeverFallBack(t *testing.T) {
+	old := runHelper
+	t.Cleanup(func() { runHelper = old })
+	for _, answer := range []error{nil, fmt.Errorf("%w: %w", errPending, context.DeadlineExceeded)} {
+		n := desktopOn(t)
+		runHelper = func(context.Context, command) error { return answer }
+		fb := &Recorder{}
+		h := &helperBackend{n: n, app: "/s/demo Notifier.app", exe: "/x/notifier", fallback: fb,
+			register: func(string) error { t.Error("registered again"); return nil }}
+		via, err := h.sendVia(context.Background(), Notification{Title: "t"})
+		if !errors.Is(err, answer) || via != "helper" || len(fb.Sent()) != 0 {
+			t.Fatalf("answer %v: err %v, via %q, fallback %d", answer, err, via, len(fb.Sent()))
+		}
+	}
+}
+
+// Under go test or CI desktop delivery is off, and so is the fallback: a
+// failing helper reports its error and osascript is not run.
+func TestNoFallbackWhileDesktopIsOff(t *testing.T) {
+	old := runHelper
+	t.Cleanup(func() { runHelper = old })
+	runHelper = func(context.Context, command) error { return &exitError{code: 1, msg: "boom"} }
+	for name, n := range map[string]*Notifier{
+		"go test": func() *Notifier { n := desktopOn(t); n.testing = func() bool { return true }; return n }(),
+		"CI":      func() *Notifier { n := desktopOn(t); n.getenv = env("CI", "true"); return n }(),
+	} {
+		fb := &Recorder{}
+		h := &helperBackend{n: n, app: "/s/demo Notifier.app", exe: "/x/notifier", fallback: fb,
+			register: func(string) error { return nil }}
+		if _, err := h.sendVia(context.Background(), Notification{Title: "t"}); err == nil || len(fb.Sent()) != 0 {
+			t.Fatalf("%s: err %v, fallback %d", name, err, len(fb.Sent()))
+		}
+	}
+}
+
+// Notifier.Send names the backend that delivered, so a fallback reads as
+// osascript, not helper.
+func TestResultNamesTheFallbackThatDelivered(t *testing.T) {
+	old := runHelper
+	t.Cleanup(func() { runHelper = old })
+	runHelper = func(context.Context, command) error { return &exitError{code: 1, msg: "boom"} }
+	n := desktopOn(t)
+	n.backend = &helperBackend{n: n, app: "/s/demo Notifier.app", exe: "/x/notifier", fallback: &Recorder{},
+		register: func(string) error { return nil }}
+	n.once.Do(func() {})
+	res, err := n.Send(context.Background(), Notification{Title: "t"})
+	if err != nil || res.Backend != "recorder" {
+		t.Fatalf("Send = %+v, %v; want delivered by the fallback", res, err)
 	}
 }
 

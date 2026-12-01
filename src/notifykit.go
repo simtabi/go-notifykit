@@ -240,13 +240,28 @@ func (n *Notifier) Send(ctx context.Context, nt Notification) (Result, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, n.cfg.Timeout)
 	defer cancel()
-	if err := b.Send(ctx, nt); err != nil {
+	via, err := sendVia(ctx, b, nt)
+	if err != nil {
 		if errors.Is(err, errPending) {
 			return Result{Backend: b.Name(), Pending: true}, nil
 		}
 		return Result{}, fmt.Errorf("%s: %w", b.Name(), err)
 	}
-	return Result{Backend: b.Name()}, nil
+	return Result{Backend: via}, nil
+}
+
+// viaSender is a backend that can hand a notification to a fallback, and
+// says which backend delivered it (the macOS helper falls back to osascript).
+type viaSender interface {
+	sendVia(ctx context.Context, nt Notification) (string, error)
+}
+
+// sendVia sends through b and returns the name of the backend that delivered.
+func sendVia(ctx context.Context, b Backend, nt Notification) (string, error) {
+	if v, ok := b.(viaSender); ok {
+		return v.sendVia(ctx, nt)
+	}
+	return b.Name(), b.Send(ctx, nt)
 }
 
 // Backend reports the backend Send uses, choosing it if it has not been
